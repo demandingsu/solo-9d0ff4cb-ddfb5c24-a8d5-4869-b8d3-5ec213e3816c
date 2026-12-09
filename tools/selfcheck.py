@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""端到端自检：对运行中的服务执行全部规定场景。
+"""端到端自检：对运行中的服务执行残件补扫全部规定场景。
 
 用法： python3 -I tools/selfcheck.py [base_url]
 """
@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import sys
-import threading
-import time
-import urllib.request
 import urllib.error
+import urllib.request
+import uuid
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLES = os.path.normpath(os.path.join(HERE, "..", "samples"))
@@ -30,167 +31,91 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"[FAIL] {name} {detail}")
 
 
-def http(method: str, url: str, data: bytes | None = None):
-    req = urllib.request.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/octet-stream")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            body = resp.read()
-            return resp.status, body
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+class Client:
+    """带 Cookie 罐的 HTTP 客户端，模拟同一个值班员浏览器会话。"""
 
+    def __init__(self) -> None:
+        self.cookie: str | None = None
 
-def new_session() -> str:
-    status, body = http("POST", f"{BASE}/api/sessions")
-    assert status == 200, body
-    return json.loads(body)["session_id"]
+    def request(self, method: str, url: str,
+                body: bytes | None = None,
+                content_type: str | None = None):
+        headers = {}
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        if content_type:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+                self._absorb_cookie(resp.headers.get_all("Set-Cookie") or [])
+                return resp.status, data
+        except urllib.error.HTTPError as exc:
+            self._absorb_cookie(exc.headers.get_all("Set-Cookie") or [])
+            return exc.code, exc.read()
 
+    def _absorb_cookie(self, cookies: list[str]) -> None:
+        for raw in cookies:
+            pair = raw.split(";", 1)[0]
+            if pair.startswith("sheet_session="):
+                self.cookie = pair
 
-class SSECollector(threading.Thread):
-    """后台收集 SSE 事件，支持暂停/继续场景的实时断言。"""
+    def get_json(self, path: str) -> dict:
+        status, body = self.request("GET", BASE + path)
+        assert status == 200, body
+        return json.loads(body)
 
-    def __init__(self, sid: str):
-        super().__init__(daemon=True)
-        self.sid = sid
-        self.events: list[dict] = []
-        self._stop = threading.Event()
+    def post_json(self, path: str) -> dict:
+        status, body = self.request("POST", BASE + path)
+        return {"status": status, **json.loads(body)}
 
-    def run(self) -> None:
-        req = urllib.request.Request(f"{BASE}/api/events?sid={self.sid}")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            event_type = None
-            for raw in resp:
-                if self._stop.is_set():
-                    break
-                line = raw.decode("utf-8").strip()
-                if line.startswith("event:"):
-                    event_type = line.split(":", 1)[1].strip()
-                elif line.startswith("data:") and event_type:
-                    payload = json.loads(line.split(":", 1)[1].strip())
-                    payload["_event"] = event_type
-                    self.events.append(payload)
-                    event_type = None
-                    if payload["_event"] in ("complete", "error"):
-                        return
-
-    def wait_terminal(self, timeout: float = 15) -> dict:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self.events and self.events[-1]["_event"] in ("complete", "error"):
-                return self.events[-1]
-            time.sleep(0.05)
-        raise AssertionError("SSE 未在超时内收到终态事件")
-
-    def rows(self) -> list[dict]:
-        return [e for e in self.events if e["_event"] == "row"]
-
-    def stop(self) -> None:
-        self._stop.set()
-
-
-def upload(sid: str, data: bytes, part: int, pause_at: int | None = None,
-           abort_at: int | None = None):
-    """分片上传；pause_at 处停手（不发 end），abort_at 处发 abort。"""
-    offset = 0
-    while offset < len(data):
-        size = min(part, len(data) - offset)
-        last = offset + size == len(data)
-        if pause_at is not None and offset < pause_at <= offset + size:
-            return offset  # 停传，保持会话
-        if abort_at is not None and offset >= abort_at:
-            http("POST", f"{BASE}/api/upload?sid={sid}&abort=1", b"")
-            return offset
-        status, body = http(
-            "POST", f"{BASE}/api/upload?sid={sid}&end={1 if last else 0}",
-            data[offset:offset + size],
+    def post_multipart(self, path: str, fields: dict, files: dict) -> dict:
+        boundary = "----sheetboundary" + uuid.uuid4().hex
+        chunks: list[bytes] = []
+        for name, value in fields.items():
+            chunks.append(f"--{boundary}\r\n".encode())
+            chunks.append(
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+            )
+            chunks.append(str(value).encode() + b"\r\n")
+        for name, (filename, data) in files.items():
+            chunks.append(f"--{boundary}\r\n".encode())
+            chunks.append(
+                f'Content-Disposition: form-data; name="{name}"; '
+                f'filename="{filename}"\r\n'.encode()
+            )
+            chunks.append(b"Content-Type: image/png\r\n\r\n")
+            chunks.append(data)
+            chunks.append(b"\r\n")
+        chunks.append(f"--{boundary}--\r\n".encode())
+        body = b"".join(chunks)
+        status, raw = self.request(
+            "POST", BASE + path, body,
+            content_type=f"multipart/form-data; boundary={boundary}",
         )
-        if status >= 400:
-            return status, body
-        offset += size
-    return offset
+        return {"status": status, **json.loads(raw)}
+
+    def get_bytes(self, path: str):
+        return self.request("GET", BASE + path)
+
+
+def sample(name: str) -> bytes:
+    with open(os.path.join(SAMPLES, name), "rb") as f:
+        return f.read()
 
 
 # --------------------------------------------------------------------------- #
-def scenario_health_and_archive():
-    status, body = http("GET", f"{BASE}/api/health")
-    check("健康检查 200", status == 200)
-    status, archive_before = http("GET", f"{BASE}/api/archive")
-    check("归档图初始可下载", status == 200 and archive_before[:8]
-          == b"\x89PNG\r\n\x1a\n")
-    return archive_before
+def parse_png_info(png: bytes) -> tuple[int, int]:
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    length = struct.unpack(">I", png[8:12])[0]
+    ctype = png[12:16]
+    assert ctype == b"IHDR" and length == 13
+    width, height = struct.unpack(">II", png[16:24])
+    return width, height
 
 
-def scenario_happy_path(sample: bytes):
-    sid = new_session()
-    sse = SSECollector(sid)
-    sse.start()
-    result = upload(sid, sample, part=64)
-    terminal = sse.wait_terminal()
-    rows = sse.rows()
-    check("完整上传返回 complete", terminal["_event"] == "complete"
-          and terminal["rows"] == 260)
-    check("SSE 逐行推送共 260 行", len(rows) == 260)
-    check("行索引严格递增", [r["index"] for r in rows] == list(range(260)))
-    check("每行 120 灰度字节", all(len(__import__("base64").b64decode(r["data"]["b64"]))
-          == 120 for r in rows))
-    # 像素与原图一致：与样图生成公式逐字节比对（SSE 给的是重建后像素，
-    # 不能与压缩流里“过滤后”的扫描行直接比）
-    sys.path.insert(0, HERE)
-    from unit_check import expected_gray  # noqa: E402
-    import base64
-    ok = True
-    for y in range(260):
-        got = base64.b64decode(rows[y]["data"]["b64"])
-        want = bytes(expected_gray(x, y) for x in range(120))
-        if got != want:
-            ok = False
-            break
-    check("推送像素与原图灰度值逐字节一致", ok)
-    sse.stop()
-    return sid
-
-
-def scenario_archive_swapped(original_archive: bytes, sample: bytes):
-    # 本质行为：成功上传后归档必须等于刚核验通过的新图，且为合法 PNG。
-    # 不依赖“上一张与新图不同”，使自检可在已写过数据的目录上重复运行。
-    status, now = http("GET", f"{BASE}/api/archive")
-    check("成功后归档图等于刚核验通过的新图", status == 200 and now == sample
-          and now[:8] == b"\x89PNG\r\n\x1a\n")
-    # 干净首跑时（初始为 seed）额外验证确实发生了换图
-    if original_archive != sample:
-        check("首跑时归档图与旧归档不同（确已换图）", now != original_archive)
-
-
-def scenario_pause_resume(sample: bytes):
-    sid = new_session()
-    sse = SSECollector(sid)
-    sse.start()
-    # 停在文件约 1/3 处（必然落在某个 IDAT 块 CRC 之前/之中）
-    pause_at = len(sample) // 3
-    sent = upload(sid, sample, part=48, pause_at=pause_at)
-    time.sleep(0.6)
-    rows_while_paused = len(sse.rows())
-    check("停传时已有像素行到达且可翻看", rows_while_paused > 0)
-    check("停传期间无终态事件", not sse.events
-          or sse.events[-1]["_event"] not in ("complete", "error"))
-    # 归档图未受影响
-    _, archive = http("GET", f"{BASE}/api/archive")
-    check("停传期间正式下载仍是上一张归档图", archive == sample)
-    # 续传
-    status, body = http(
-        "POST", f"{BASE}/api/upload?sid={sid}&end=1", sample[sent:])
-    check("续传末片 200", status == 200 and json.loads(body).get("committed") is True)
-    terminal = sse.wait_terminal()
-    check("续传后 complete 且行数齐全",
-          terminal["_event"] == "complete" and len(sse.rows()) == 260)
-    sse.stop()
-
-
-def idat_block_ends(png: bytes) -> list[int]:
-    """返回每个 IDAT 块（含 4 字节 CRC）的文件结束偏移。"""
-    import struct
+def idat_ends(png: bytes) -> list[int]:
     pos, ends = 8, []
     while pos < len(png):
         length = struct.unpack(">I", png[pos:pos + 4])[0]
@@ -202,142 +127,172 @@ def idat_block_ends(png: bytes) -> list[int]:
     return ends
 
 
-def scenario_pause_mid_crc(sample: bytes):
-    """精确停在某个 IDAT 块的 CRC 只到 2 字节处：已到行必须可看且像素正确。"""
-    import base64
-    from unit_check import expected_gray
-    # 选第三个 IDAT 块，停在其 CRC 还差 2 字节的位置
-    stop = idat_block_ends(sample)[2] - 2
-    sid = new_session()
-    sse = SSECollector(sid)
-    sse.start()
-    # 逐字节级分片，确保能恰好停在 stop
-    sent = upload(sid, sample, part=37, pause_at=stop)
-    assert sent <= stop, (sent, stop)
-    # 把剩余到 stop 的字节补齐（仍不发 end），精确停在 CRC 中途
-    if sent < stop:
-        status, _ = http("POST", f"{BASE}/api/upload?sid={sid}&end=0",
-                         sample[sent:stop])
-        assert status == 200
-    time.sleep(0.5)
-    rows = sse.rows()
-    check("精确停在 IDAT 块 CRC 中途时已有像素行", len(rows) > 0)
-    check("CRC 未到齐时已到像素与原图逐字节一致", all(
-        base64.b64decode(r["data"]["b64"])
-        == bytes(expected_gray(x, r["index"]) for x in range(120))
-        for r in rows))
-    check("CRC 中途停传不产生终态事件",
-          sse.events[-1]["_event"] not in ("complete", "error"))
-    # 续传剩余全部字节
-    status, body = http("POST", f"{BASE}/api/upload?sid={sid}&end=1",
-                        sample[stop:])
-    check("CRC 中途停传后续传成功",
-          status == 200 and json.loads(body).get("committed") is True)
-    terminal = sse.wait_terminal()
-    check("续传后整图核验通过、260 行齐全",
-          terminal["_event"] == "complete" and len(sse.rows()) == 260)
-    sse.stop()
+def main() -> None:
+    full = sample("drawing.png")
+    residual_bytes = sample("drawing-truncated.png")
+    rescan_bytes = sample("drawing-rescan.png")
+    bad_crc_bytes = sample("drawing-bad-crc.png")
+    bad_magic_bytes = sample("bad-magic.png")
 
+    print("== 1. 健康检查与原归档接口 ==")
+    c = Client()
+    status, body = c.request("GET", BASE + "/api/health")
+    check("健康检查 200", status == 200)
+    status, archive = c.get_bytes("/api/archive")
+    check("/api/archive 始终可下载 PNG",
+          status == 200 and archive[:8] == b"\x89PNG\r\n\x1a\n")
 
-def scenario_bad_crc(data: bytes):
-    sid = new_session()
-    sse = SSECollector(sid)
-    sse.start()
-    upload(sid, data, part=80)
-    terminal = sse.wait_terminal()
-    check("尾块 CRC 失败收到 error/crc_failed",
-          terminal["_event"] == "error" and terminal["category"] == "crc_failed")
-    # 失败后不允许继续往同一会话上传
-    status, body = http("POST", f"{BASE}/api/upload?sid={sid}&end=0", b"")
-    check("失败会话再上传被拒（409）", status == 409)
-    sse.stop()
+    print("== 2. 残件上传：标出第一条补扫行 ==")
+    resp = c.post_multipart("/api/residual", {},
+                            {"residual": ("drawing-truncated.png", residual_bytes)})
+    state = resp["state"]
+    check("残件上传 200 且进入待补扫阶段",
+          resp["status"] == 200 and resp["ok"] and state["stage"] == "awaiting_rescan",
+          json.dumps(resp, ensure_ascii=False))
+    kept = state["kept_rows"]
+    check("第一条补扫行 = 保留行数 + 1（从 1 起算）",
+          state["next_row"] == kept + 1 and state["missing_rows"] == 260 - kept)
+    check("残件宽高来自 IHDR", state["width"] == 120 and state["height"] == 260)
+    check("页面状态可经 /api/state 恢复",
+          c.get_json("/api/state")["stage"] == "awaiting_rescan")
 
+    print("== 3. 起始行错误被拒，且可换图重试 ==")
+    resp = c.post_multipart(
+        "/api/rescan",
+        {"start_row": kept},  # 故意小 1
+        {"rescan": ("drawing-rescan.png", rescan_bytes)},
+    )
+    check("起始行对不上时拒绝（422）",
+          resp["status"] == 422 and resp["category"] == "rescan_failed")
+    check("失败后仍处于待补扫、保留尝试次数",
+          resp["state"]["stage"] == "awaiting_rescan"
+          and resp["state"]["rescan_attempts"] == 1)
 
-def scenario_bad_magic(data: bytes):
-    sid = new_session()
-    sse = SSECollector(sid)
-    sse.start()
-    upload(sid, data, part=40)
-    terminal = sse.wait_terminal()
-    check("魔数错误收到 error/bad_magic",
-          terminal["_event"] == "error" and terminal["category"] == "bad_magic")
-    sse.stop()
+    print("== 4. 宽度不匹配被拒 ==")
+    # 手工造一张宽度不同但高度等于缺行数的灰度 PNG
+    missing = 260 - kept
+    ihdr = struct.pack(">IIBBBBB", 60, missing, 8, 0, 0, 0, 0)
 
-
-def scenario_abort_truncation(sample: bytes):
-    sid = new_session()
-    sse = SSECollector(sid)
-    sse.start()
-    upload(sid, sample, part=64, abort_at=len(sample) // 2)
-    terminal = sse.wait_terminal()
-    check("主动中止按截断处理 error/truncated",
-          terminal["_event"] == "error" and terminal["category"] == "truncated")
-    sse.stop()
-
-
-def scenario_illegal_length():
-    """声明超长块（长度超过文件实际内容）-> 非法/截断。"""
-    import struct, zlib
-    ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 0, 0, 0, 0)
-    def chk(t, d):
+    def chk(t: bytes, d: bytes) -> bytes:
         return (struct.pack(">I", len(d)) + t + d
                 + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF))
-    # 手工把 IDAT 长度改成 999999，实际数据很短
-    payload = zlib.compress(b"\x00" * 20)
-    png = (b"\x89PNG\r\n\x1a\n" + chk(b"IHDR", ihdr)
-           + struct.pack(">I", 999999) + b"IDAT" + payload
-           + struct.pack(">I", zlib.crc32(b"IDAT" + payload) & 0xFFFFFFFF)
-           + chk(b"IEND", b""))
-    sid = new_session()
-    sse = SSECollector(sid)
-    sse.start()
-    upload(sid, png, part=64)
-    terminal = sse.wait_terminal()
-    check("块长非法/数据不足被判错误",
-          terminal["_event"] == "error"
-          and terminal["category"] in ("illegal_chunk", "truncated"))
-    sse.stop()
 
+    payload = zlib.compress(b"\x00" * (61 * missing))
+    narrow = (b"\x89PNG\r\n\x1a\n" + chk(b"IHDR", ihdr)
+              + chk(b"IDAT", payload) + chk(b"IEND", b""))
+    resp = c.post_multipart(
+        "/api/rescan", {"start_row": kept + 1},
+        {"rescan": ("narrow.png", narrow)},
+    )
+    check("宽度对不上时拒绝", resp["status"] == 422 and "宽度" in resp["message"])
 
-def scenario_next_upload_unaffected(sample: bytes):
-    _, archive_before = http("GET", f"{BASE}/api/archive")
-    sid = new_session()  # 失败之后立刻开新会话
-    sse = SSECollector(sid)
-    sse.start()
-    upload(sid, sample, part=96)
-    terminal = sse.wait_terminal()
-    check("失败后仍可上传下一张并成功", terminal["_event"] == "complete")
-    _, archive_after = http("GET", f"{BASE}/api/archive")
-    check("归档图保持可下载且内容正确", archive_after == sample
-          and archive_after == archive_before)
-    sse.stop()
+    print("== 5. 行数不匹配被拒（可继续重试）==")
+    bad_h_ihdr = struct.pack(">IIBBBBB", 120, missing + 1, 8, 0, 0, 0, 0)
+    payload2 = zlib.compress(b"\x00" * (121 * (missing + 1)))
+    tall = (b"\x89PNG\r\n\x1a\n" + chk(b"IHDR", bad_h_ihdr)
+            + chk(b"IDAT", payload2) + chk(b"IEND", b""))
+    resp = c.post_multipart(
+        "/api/rescan", {"start_row": kept + 1},
+        {"rescan": ("tall.png", tall)},
+    )
+    check("行数对不上时拒绝", resp["status"] == 422 and "行数" in resp["message"])
+    check("多次失败后残件仍在、无需重传",
+          c.get_json("/api/state")["stage"] == "awaiting_rescan")
 
+    print("== 6. 补扫图整图核验失败（截断）被拒 ==")
+    cut_rescan = rescan_bytes[:idat_ends(rescan_bytes)[0]]
+    resp = c.post_multipart(
+        "/api/rescan", {"start_row": kept + 1},
+        {"rescan": ("cut.png", cut_rescan)},
+    )
+    check("截断补扫图整图核验失败", resp["status"] == 422
+          and resp["category"] == "rescan_failed")
 
-def main() -> None:
-    sample = open(os.path.join(SAMPLES, "drawing.png"), "rb").read()
-    bad_crc = open(os.path.join(SAMPLES, "drawing-bad-crc.png"), "rb").read()
-    bad_magic = open(os.path.join(SAMPLES, "bad-magic.png"), "rb").read()
+    print("== 7. 正确补扫通过并合并 ==")
+    resp = c.post_multipart(
+        "/api/rescan", {"start_row": kept + 1},
+        {"rescan": ("drawing-rescan.png", rescan_bytes)},
+    )
+    check("补扫成功进入 complete",
+          resp["status"] == 200 and resp["ok"]
+          and resp["state"]["stage"] == "complete",
+          json.dumps(resp, ensure_ascii=False))
 
-    print("== 1. 健康检查与初始归档 ==")
-    original_archive = scenario_health_and_archive()
-    print("== 2. 完整上传 + 像素逐字节一致 ==")
-    scenario_happy_path(sample)
-    print("== 3. 归档原子换图 ==")
-    scenario_archive_swapped(original_archive, sample)
-    print("== 4. CRC 到达前停传 / 续传 ==")
-    scenario_pause_resume(sample)
-    print("== 4b. 精确停在 IDAT 块 CRC 中途 ==")
-    scenario_pause_mid_crc(sample)
-    print("== 5. 尾块 CRC 失败 ==")
-    scenario_bad_crc(bad_crc)
-    print("== 6. 魔数错误 ==")
-    scenario_bad_magic(bad_magic)
-    print("== 7. 中止（截断） ==")
-    scenario_abort_truncation(sample)
-    print("== 8. 块长非法 ==")
-    scenario_illegal_length()
-    print("== 9. 失败后下一张不受影响 ==")
-    scenario_next_upload_unaffected(sample)
+    print("== 8. 下载原尺寸完整 PNG，像素与来源一致 ==")
+    status, result_png = c.get_bytes("/api/result?download=1")
+    check("结果下载 200 且为 PNG", status == 200
+          and result_png[:8] == b"\x89PNG\r\n\x1a\n")
+    w, h = parse_png_info(result_png)
+    check("结果为原尺寸 120x260", (w, h) == (120, 260))
+    # 与原完整图逐像素比对（重新编码 filter=None，解码后像素必须一致）
+    sys.path.insert(0, os.path.dirname(HERE))
+    from app.png_parser import parse_strict  # noqa: E402
+    got_rows = parse_strict(result_png)["rows"]
+    want_rows = parse_strict(full)["rows"]
+    check("合并图像素与原完整图逐字节一致", got_rows == want_rows)
+    # 两段分别与各自来源一致
+    rescan_rows = parse_strict(rescan_bytes)["rows"]
+    check("残件段与补扫段分别匹配来源",
+          got_rows[:kept] == want_rows[:kept] and got_rows[kept:] == rescan_rows)
+    check("未完成时 /api/result 不可访问（新会话）",
+          Client().get_bytes("/api/result")[0] == 404)
+
+    print("== 9. 完整块未通过 CRC：页面说明原因、无保留行 ==")
+    c2 = Client()
+    resp = c2.post_multipart(
+        "/api/residual", {},
+        {"residual": ("drawing-bad-crc.png", bad_crc_bytes)},
+    )
+    check("坏 CRC 残件返回 crc_failed",
+          resp["status"] == 422 and resp["category"] == "crc_failed"
+          and resp["state"]["stage"] == "terminal_error",
+          json.dumps(resp, ensure_ascii=False))
+    check("坏 CRC 会话不接受补扫",
+          c2.post_multipart(
+              "/api/rescan", {"start_row": 1},
+              {"rescan": ("x.png", rescan_bytes)})["status"] == 409)
+
+    print("== 10. 魔数错误：没有可保留的行 ==")
+    c3 = Client()
+    resp = c3.post_multipart(
+        "/api/residual", {},
+        {"residual": ("bad-magic.png", bad_magic_bytes)},
+    )
+    check("坏魔数返回 bad_magic 并说明原因",
+          resp["status"] == 422 and resp["category"] == "bad_magic"
+          and resp["state"]["stage"] == "terminal_error")
+
+    print("== 11. 已无缺行（上传完整 PNG）说明原因 ==")
+    c4 = Client()
+    resp = c4.post_multipart(
+        "/api/residual", {},
+        {"residual": ("drawing.png", full)},
+    )
+    check("完整图被识别为无缺行",
+          resp["status"] == 422 and resp["category"] == "no_missing_rows"
+          and "无缺行" in resp["message"])
+
+    print("== 12. 没有可保留行的残件说明原因 ==")
+    ihdr_end = 8 + 8 + 13 + 4
+    head_only = full[:ihdr_end + 20]   # IHDR 后仅 20 字节，第一个 IDAT 不完整
+    c5 = Client()
+    resp = c5.post_multipart(
+        "/api/residual", {},
+        {"residual": ("head-only.png", head_only)},
+    )
+    check("零保留行返回 no_kept_rows",
+          resp["status"] == 422 and resp["category"] == "no_kept_rows"
+          and resp["state"]["stage"] == "terminal_error",
+          json.dumps(resp, ensure_ascii=False))
+
+    print("== 13. 归档接口全程不受补扫流程影响 ==")
+    status, archive_after = c.get_bytes("/api/archive")
+    check("归档图始终可下载且未被补扫流程改写",
+          status == 200 and archive_after == archive)
+
+    print("== 14. 重置后可开始下一张任务 ==")
+    resp = c.post_json("/api/reset")
+    check("reset 回到 empty", resp["ok"] and resp["stage"] == "empty")
 
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     sys.exit(1 if FAIL else 0)

@@ -1,314 +1,207 @@
-/* 长幅图纸逐行预览前端：分片上传 + SSE 逐行渲染 */
-"use strict";
+/* 长幅图纸残件补扫前端逻辑（无第三方依赖）。 */
+(function () {
+  "use strict";
 
-const $ = (id) => document.getElementById(id);
+  const $ = (id) => document.getElementById(id);
 
-const els = {
-  fileInput: $("file-input"),
-  fileName: $("file-name"),
-  start: $("btn-start"),
-  pause: $("btn-pause"),
-  resume: $("btn-resume"),
-  abort: $("btn-abort"),
-  chunkSize: $("chunk-size"),
-  delayMs: $("delay-ms"),
-  status: $("upload-status"),
-  meta: $("preview-meta"),
-  scroll: $("canvas-scroll"),
-  canvas: $("canvas"),
-  errorBox: $("preview-error"),
-  archiveImg: $("archive-img"),
-  archiveLink: $("archive-link"),
-  refreshArchive: $("btn-refresh-archive"),
-};
+  const els = {
+    residualInput: $("residual-input"),
+    residualName: $("residual-name"),
+    btnUploadResidual: $("btn-upload-residual"),
+    btnReset: $("btn-reset"),
+    residualStatus: $("residual-status"),
 
-const ctx = els.canvas.getContext("2d", { alpha: false });
-let imageData = null;
+    rescanCard: $("rescan-card"),
+    residualMeta: $("residual-meta"),
+    startRow: $("start-row"),
+    startRowHint: $("start-row-hint"),
+    rescanInput: $("rescan-input"),
+    rescanName: $("rescan-name"),
+    btnUploadRescan: $("btn-upload-rescan"),
+    rescanStatus: $("rescan-status"),
 
-let sessionId = null;
-let evtSource = null;
-let file = null;
-let offset = 0;
-let paused = false;
-let aborted = false;
-let uploading = false;
-let terminal = false;
-let resumeResolve = null;
-let rowsReceived = 0;
-let headerInfo = null;
+    resultCard: $("result-card"),
+    resultLink: $("result-link"),
+    btnPreviewResult: $("btn-preview-result"),
+    resultPreviewWrap: $("result-preview-wrap"),
+    resultPreview: $("result-preview"),
+  };
 
-// --------------------------------------------------------------------------- //
-// 界面工具
-// --------------------------------------------------------------------------- //
-function setStatus(text, kind = "idle") {
-  els.status.textContent = text;
-  els.status.className = `status ${kind}`;
-}
+  let residualFile = null;
+  let rescanFile = null;
 
-function setButtons() {
-  const hasFile = !!file;
-  els.start.disabled = !hasFile || uploading;
-  els.pause.disabled = !uploading || paused || terminal;
-  els.resume.disabled = !uploading || !paused || terminal;
-  els.abort.disabled = !uploading || terminal;
-}
-
-function showError(message, detail) {
-  terminal = true;
-  els.errorBox.classList.remove("hidden");
-  els.errorBox.innerHTML = "";
-  const t = document.createElement("div");
-  t.className = "title";
-  t.textContent = "本次预览已撤下：" + message;
-  const d = document.createElement("div");
-  d.className = "detail";
-  d.textContent = detail ? "服务端细节：" + detail : "";
-  els.errorBox.append(t, d);
-  // 撤下本次预览
-  ctx.clearRect(0, 0, els.canvas.width, els.canvas.height);
-  els.canvas.width = els.canvas.height = 0;
-  els.meta.textContent = "预览已撤下，可重新选择文件上传下一张。";
-  setStatus(message, "error");
-}
-
-function resetPreview() {
-  terminal = false;
-  paused = false;
-  aborted = false;
-  offset = 0;
-  rowsReceived = 0;
-  headerInfo = null;
-  imageData = null;
-  els.canvas.width = els.canvas.height = 0;
-  els.errorBox.classList.add("hidden");
-  els.errorBox.innerHTML = "";
-  els.meta.textContent = "等待 IHDR 到达……";
-}
-
-function b64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function drawRow(index, gray) {
-  if (!imageData) return;
-  const px = imageData.data;
-  const w = imageData.width;
-  const base = index * w * 4;
-  for (let x = 0; x < w; x++) {
-    const g = gray[x];
-    const p = base + x * 4;
-    px[p] = g;
-    px[p + 1] = g;
-    px[p + 2] = g;
-    px[p + 3] = 255;
-  }
-  ctx.putImageData(imageData, 0, 0);
-}
-
-// --------------------------------------------------------------------------- //
-// SSE
-// --------------------------------------------------------------------------- //
-function openEvents(sid) {
-  const es = new EventSource(`/api/events?sid=${encodeURIComponent(sid)}`);
-
-  es.addEventListener("header", (ev) => {
-    const { width, height } = JSON.parse(ev.data);
-    headerInfo = { width, height };
-    els.canvas.width = width;
-    els.canvas.height = height;
-    imageData = ctx.createImageData(width, height);
-    // 默认填充深灰，未到达行与已到达行可区分
-    imageData.data.fill(30);
-    ctx.putImageData(imageData, 0, 0);
-    els.meta.textContent = `IHDR 已到：${width} × ${height}，8 位灰度，非隔行。`;
-  });
-
-  es.addEventListener("row", (ev) => {
-    const row = JSON.parse(ev.data);
-    const gray = row.data && row.data.b64 ? b64ToBytes(row.data.b64) : null;
-    if (!gray) return;
-    drawRow(row.index, gray);
-    rowsReceived += 1;
-    if (rowsReceived % 10 === 0 || (headerInfo && rowsReceived === headerInfo.height)) {
-      els.meta.textContent =
-        `已到 ${rowsReceived}${headerInfo ? " / " + headerInfo.height : ""} 行，` +
-        `可在框内滚动翻看；像素由服务端反过滤还原，与原图一致。`;
+  // ------------------------------------------------------------------ //
+  // 通用请求
+  // ------------------------------------------------------------------ //
+  async function postForm(url, form) {
+    const resp = await fetch(url, { method: "POST", body: form });
+    let payload = null;
+    try {
+      payload = await resp.json();
+    } catch (e) {
+      payload = { ok: false, category: "bad_request", message: `服务返回无法解析（HTTP ${resp.status}）` };
     }
-  });
-
-  es.addEventListener("status", (ev) => {
-    const s = JSON.parse(ev.data);
-    if (!terminal) setStatus(s.message, "running");
-  });
-
-  es.addEventListener("complete", (ev) => {
-    const info = JSON.parse(ev.data);
-    terminal = true;
-    setStatus(
-      `整张图核验通过：${info.width} × ${info.height}，共 ${info.rows} 行，已切换归档图。`,
-      "ok"
-    );
-    els.meta.textContent = `全部 ${info.rows} 行到达并核验通过。`;
-    refreshArchiveImage();
-    closeEvents();
-    setButtons();
-  });
-
-  es.addEventListener("error", (ev) => {
-    if (terminal) return;
-    let payload = {};
-    try { payload = JSON.parse(ev.data); } catch (_) { /* 连接级错误 */ }
-    if (payload && payload.message) {
-      showError(payload.message, payload.detail || "");
-      // 服务端已关闭连接，主动断开，避免 EventSource 自动重连反复重放错误
-      closeEvents();
-    } else if (!uploading) {
-      setStatus("事件连接中断。", "error");
-    }
-    setButtons();
-  });
-
-  return es;
-}
-
-function closeEvents() {
-  if (evtSource) {
-    evtSource.close();
-    evtSource = null;
+    return { ok: resp.ok && payload.ok !== false, payload };
   }
-}
 
-// --------------------------------------------------------------------------- //
-// 上传
-// --------------------------------------------------------------------------- //
-async function createSession() {
-  const resp = await fetch("/api/sessions", { method: "POST" });
-  if (!resp.ok) throw new Error("无法创建上传会话");
-  return (await resp.json()).session_id;
-}
+  function setStatus(node, kind, text) {
+    node.className = "status " + kind;
+    node.textContent = text;
+  }
 
-async function postPart(sid, blob, query) {
-  const resp = await fetch(`/api/upload?sid=${encodeURIComponent(sid)}&${query}`, {
-    method: "POST",
-    body: blob,
-    headers: { "Content-Type": "application/octet-stream" },
-  });
-  let payload = null;
-  try { payload = await resp.json(); } catch (_) { /* 非 JSON */ }
-  return { ok: resp.ok, payload };
-}
+  // ------------------------------------------------------------------ //
+  // 状态渲染
+  // ------------------------------------------------------------------ //
+  function renderState(state) {
+    if (!state) return;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function uploadLoop() {
-  uploading = true;
-  resetPreview();
-  setButtons();
-
-  try {
-    sessionId = await createSession();
-    closeEvents();
-    evtSource = openEvents(sessionId);
-
-    const partSize = Math.max(32, parseInt(els.chunkSize.value, 10) || 128);
-    const delay = Math.max(0, parseInt(els.delayMs.value, 10) || 0);
-
-    while (offset < file.size) {
-      if (aborted) return;
-      if (paused) {
-        setStatus(
-          `已暂停于第 ${offset} 字节。已到达的 ${rowsReceived} 个像素行仍可滚动翻看，` +
-          `当前数据块的 CRC 校验值尚未收到也不影响这些行。`,
-          "running"
-        );
-        await new Promise((resolve) => { resumeResolve = resolve; });
-        resumeResolve = null;
-        if (aborted) return;
+    if (state.stage === "awaiting_rescan") {
+      els.rescanCard.classList.remove("hidden");
+      els.resultCard.classList.add("hidden");
+      const nextRow = state.next_row;
+      els.residualMeta.innerHTML = "";
+      const items = [
+        ["原图尺寸（IHDR）", `${state.width} × ${state.height} 像素`],
+        ["残件保留行数", `${state.kept_rows} 行（第 1 ～ ${state.kept_rows} 行）`],
+        ["尚缺行数", `${state.missing_rows} 行`],
+        ["第一条要补扫的行", `第 ${nextRow} 行`],
+        ["通过 CRC 的 IDAT 块", `${state.idat_verified} 个`],
+      ];
+      for (const [k, v] of items) {
+        const div = document.createElement("div");
+        div.className = "meta-item";
+        div.innerHTML = `<span class="meta-key"></span><span class="meta-val"></span>`;
+        div.querySelector(".meta-key").textContent = k;
+        div.querySelector(".meta-val").textContent = v;
+        els.residualMeta.appendChild(div);
       }
-
-      const slice = file.slice(offset, Math.min(offset + partSize, file.size));
-      const isLast = offset + partSize >= file.size;
-      setStatus(
-        `上传中：${offset}/${file.size} 字节，已还原 ${rowsReceived} 行……`,
-        "running"
-      );
-      const { ok, payload } = await postPart(
-        sessionId, slice, isLast ? "end=1" : "end=0"
-      );
-      if (!ok) {
-        // 中止与在途分片竞态时错误可能已由 SSE 处理，避免重复弹错
-        if (terminal) return;
-        if (payload && payload.message) showError(payload.message, payload.detail || "");
-        else showError("上传失败，预览已撤下。", "");
-        return;
+      els.startRow.value = nextRow;
+      els.startRowHint.textContent = `应填 ${nextRow}（残件保留 ${state.kept_rows} 行后的第一行）`;
+      setStatus(els.residualStatus, "ok",
+        `残件可用：已保留前 ${state.kept_rows} 行，第一条要补扫的是第 ${nextRow} 行。`);
+      if (state.last_rescan_error) {
+        setStatus(els.rescanStatus, "error",
+          `第 ${state.rescan_attempts} 次补扫失败：${state.last_rescan_error} 可换图重试。`);
+      } else {
+        setStatus(els.rescanStatus, "idle", "等待补扫。");
       }
-      offset += slice.size;
-      if (delay) await sleep(delay);
+    } else if (state.stage === "complete") {
+      els.rescanCard.classList.remove("hidden");
+      els.resultCard.classList.remove("hidden");
+      setStatus(els.rescanStatus, "ok",
+        `补扫核验通过：第 ${state.rescan_start} 行起共 ${state.rescan_rows} 行，` +
+        `与残件保留的 ${state.kept_rows} 行拼接完成。`);
+      setStatus(els.residualStatus, "ok", "残件处理完成。");
+    } else if (state.stage === "terminal_error") {
+      els.rescanCard.classList.add("hidden");
+      els.resultCard.classList.add("hidden");
+      setStatus(els.residualStatus, "error", state.message || "残件不可用。");
+    } else {
+      els.rescanCard.classList.add("hidden");
+      els.resultCard.classList.add("hidden");
+      setStatus(els.residualStatus, "idle", "尚未上传残件。");
     }
-
-    if (!terminal) {
-      setStatus("末片已发送，等待整图核验……", "running");
-    }
-  } catch (err) {
-    if (!terminal) showError("网络中断，按截断处理。", String(err));
-  } finally {
-    uploading = false;
-    setButtons();
   }
-}
 
-// --------------------------------------------------------------------------- //
-// 归档
-// --------------------------------------------------------------------------- //
-function refreshArchiveImage() {
-  const bust = `t=${Date.now()}`;
-  els.archiveImg.src = `/api/archive?${bust}`;
-  els.archiveLink.href = `/api/archive?download=1&${bust}`;
-}
+  // ------------------------------------------------------------------ //
+  // 第一步：残件
+  // ------------------------------------------------------------------ //
+  els.residualInput.addEventListener("change", () => {
+    residualFile = els.residualInput.files[0] || null;
+    els.residualName.textContent = residualFile ? residualFile.name : "未选择文件";
+    els.btnUploadResidual.disabled = !residualFile;
+  });
 
-// --------------------------------------------------------------------------- //
-// 事件绑定
-// --------------------------------------------------------------------------- //
-els.fileInput.addEventListener("change", () => {
-  file = els.fileInput.files[0] || null;
-  els.fileName.textContent = file ? `${file.name}（${file.size} 字节）` : "未选择文件";
-  resetPreview();
-  setStatus("已选择文件，点击开始上传。", "idle");
-  setButtons();
-});
+  els.btnUploadResidual.addEventListener("click", async () => {
+    if (!residualFile) return;
+    els.btnUploadResidual.disabled = true;
+    setStatus(els.residualStatus, "idle", "正在上传并解析残件……");
+    const form = new FormData();
+    form.append("residual", residualFile, residualFile.name);
+    try {
+      const { payload } = await postForm("/api/residual", form);
+      if (payload.state) renderState(payload.state);
+      if (payload.ok) {
+        setStatus(els.residualStatus, "ok", payload.message);
+      } else {
+        setStatus(els.residualStatus, "error", payload.message);
+      }
+    } catch (err) {
+      setStatus(els.residualStatus, "error", `上传失败：${err.message || err}`);
+    } finally {
+      els.btnUploadResidual.disabled = !residualFile;
+    }
+  });
 
-els.start.addEventListener("click", () => {
-  if (!file || uploading) return;
-  uploadLoop();
-  setButtons();
-});
+  els.btnReset.addEventListener("click", async () => {
+    try {
+      const resp = await fetch("/api/reset", { method: "POST" });
+      const payload = await resp.json();
+      renderState(payload);
+    } catch (err) {
+      setStatus(els.residualStatus, "error", `重置失败：${err.message || err}`);
+    }
+    els.residualInput.value = "";
+    els.rescanInput.value = "";
+    residualFile = rescanFile = null;
+    els.residualName.textContent = "未选择文件";
+    els.rescanName.textContent = "未选择文件";
+    els.btnUploadResidual.disabled = true;
+    els.btnUploadRescan.disabled = true;
+    els.resultPreviewWrap.classList.add("hidden");
+  });
 
-els.pause.addEventListener("click", () => {
-  paused = true;
-  setButtons();
-});
+  // ------------------------------------------------------------------ //
+  // 第二步：补扫
+  // ------------------------------------------------------------------ //
+  els.rescanInput.addEventListener("change", () => {
+    rescanFile = els.rescanInput.files[0] || null;
+    els.rescanName.textContent = rescanFile ? rescanFile.name : "未选择文件";
+    els.btnUploadRescan.disabled = !rescanFile;
+  });
 
-els.resume.addEventListener("click", () => {
-  paused = false;
-  if (resumeResolve) resumeResolve();
-  setButtons();
-});
+  els.btnUploadRescan.addEventListener("click", async () => {
+    if (!rescanFile) return;
+    const startRow = els.startRow.value;
+    els.btnUploadRescan.disabled = true;
+    setStatus(els.rescanStatus, "idle", "正在整图核验补扫 PNG……");
+    const form = new FormData();
+    form.append("rescan", rescanFile, rescanFile.name);
+    form.append("start_row", startRow);
+    try {
+      const { payload } = await postForm("/api/rescan", form);
+      if (payload.state) renderState(payload.state);
+      if (payload.ok) {
+        setStatus(els.rescanStatus, "ok", payload.message);
+      } else {
+        setStatus(els.rescanStatus, "error",
+          `补扫失败：${payload.message} 可更换补扫图后重试，残件无需重传。`);
+      }
+    } catch (err) {
+      setStatus(els.rescanStatus, "error", `补扫请求失败：${err.message || err}`);
+    } finally {
+      els.btnUploadRescan.disabled = !rescanFile;
+    }
+  });
 
-els.abort.addEventListener("click", async () => {
-  if (!uploading || terminal) return;
-  aborted = true;
-  paused = false;
-  if (resumeResolve) resumeResolve();
-  try {
-    if (sessionId) await postPart(sessionId, new Blob(), "abort=1");
-  } catch (_) { /* SSE 的 error 事件会兜底提示 */ }
-  setButtons();
-});
+  // ------------------------------------------------------------------ //
+  // 第三步：预览
+  // ------------------------------------------------------------------ //
+  els.btnPreviewResult.addEventListener("click", () => {
+    const url = "/api/result?t=" + Date.now();
+    els.resultPreview.src = url;
+    els.resultPreviewWrap.classList.remove("hidden");
+  });
 
-els.refreshArchive.addEventListener("click", refreshArchiveImage);
-
-setButtons();
-refreshArchiveImage();
+  // 页面加载时恢复当前会话状态（刷新页面不丢任务）
+  async function refreshState() {
+    try {
+      const resp = await fetch("/api/state");
+      const state = await resp.json();
+      renderState(state);
+    } catch (err) {
+      console.warn("状态查询失败", err);
+    }
+  }
+  refreshState();
+})();

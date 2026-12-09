@@ -1,17 +1,27 @@
-"""长幅图纸上传预览服务（仅依赖 Python 标准库）。
+"""长幅图纸断电残件补扫服务（仅依赖 Python 标准库）。
+
+流程：
+  1. 值班员上传尾部截断的残件 PNG，服务端只用通过 CRC 的连续 IDAT 还原图首
+     像素行，页面标出第一条需要补扫的行（行号从 1 起算）。
+  2. 值班员填写补扫起始行并上传补扫 PNG，无需重传残件。
+  3. 补扫图通过整图核验，且起始行、宽度、行数与残件缺行对得上，才允许下载
+     原尺寸完整 PNG；两段像素与各自来源逐字节一致。
+  4. 残件存在完整但未通过校验的块、没有可保留的行，或已无缺行时，页面说明原因；
+     补扫失败可换图重试。
 
 接口：
-  GET  /                     页面
-  POST /api/sessions         新建上传会话            -> {session_id}
-  POST /api/upload?sid=..    分片上传（可多次），末片带 end=1；中止带 abort=1
-  GET  /api/events?sid=..    SSE：header / row / complete / error / status
-  GET  /api/archive?download=1   始终返回上一张已通过整图核验的归档图
-  GET  /api/samples/<name>   本地样图
+  GET  /                          页面
+  POST /api/residual              上传残件（multipart/form-data，字段 residual）
+  GET  /api/state                 查询当前会话状态
+  POST /api/rescan                上传补扫图（multipart，字段 rescan + start_row）
+  GET  /api/result?download=1     下载合并后的原尺寸完整 PNG
+  POST /api/reset                 清空当前会话，开始处理下一张残件
+  GET  /api/archive?download=1    原归档接口：始终返回上一张归档图
+  GET  /api/samples/<name>        本地样图
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import threading
@@ -21,7 +31,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .png_parser import PNGError, StreamingPNGParser
+from .png_parser import (
+    PNGError,
+    build_png,
+    parse_residual,
+    parse_strict,
+)
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -30,114 +45,98 @@ SAMPLES_DIR = os.path.join(PROJECT_ROOT, "samples")
 DATA_DIR = os.environ.get("APP_DATA_DIR", os.path.join(PROJECT_ROOT, "data"))
 ARCHIVE_PATH = os.path.join(DATA_DIR, "current.png")
 SEED_ARCHIVE = os.path.join(SAMPLES_DIR, "seed.png")
-MAX_PART_BYTES = 32 * 1024 * 1024
-SESSION_TTL = 30 * 60          # 终态会话保留 30 分钟，便于页面查状态
-IDLE_TTL = 15 * 60            # 未终止会话空闲 15 分钟回收
+
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+SESSION_TTL = 60 * 60
+COOKIE_NAME = "sheet_session"
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".png": "image/png",
-    ".svg": "image/svg+xml",
 }
 
+# category -> 面向值班员的中文说明
 ERROR_MESSAGES = {
-    "bad_magic": "PNG 魔数错误：文件头不是合法的 PNG 签名，本次预览已撤下。",
-    "illegal_chunk": "数据块非法（未知块类型或块长度非法），本次预览已撤下。",
-    "crc_failed": "数据块校验失败：文件内容与 CRC 校验值不符，本次预览已撤下。",
-    "truncated": "文件截断：上传在数据完整前停止，本次预览已撤下。",
+    "bad_magic": "PNG 魔数错误：文件头不是合法的 PNG 签名，无法保留任何像素行。",
+    "illegal_chunk": "数据块非法：存在 IHDR/IDAT/IEND 之外的块，或块顺序、长度不合法。",
+    "crc_failed": "残件中存在完整但未通过 CRC 校验的块，按规定不能保留任何像素行，请重新获取残件。",
+    "truncated": "文件截断且无法还原出可用的像素行，请重新获取残件。",
     "unsupported": "图像格式不受支持：本服务只接受非隔行 8 位灰度 PNG。",
-    "decode_error": "图像数据解码失败，本次预览已撤下。",
-    "parse_error": "PNG 解析失败，本次预览已撤下。",
+    "decode_error": "IDAT 图像数据解码失败，无法还原像素行。",
+    "parse_error": "PNG 解析失败，无法还原像素行。",
+    "too_large": "上传文件超过允许的最大体积。",
+    "bad_request": "请求内容不符合要求。",
+    "no_residual": "当前会话还没有可用的残件，请先上传残件 PNG。",
+    "rescan_failed": "补扫图核验未通过，请换图后重试。",
 }
 
 
 # --------------------------------------------------------------------------- #
-# 上传会话
+# 会话
 # --------------------------------------------------------------------------- #
 class Session:
+    """一次残件补扫任务的服务端状态（残件只存内存，不要求客户端重传）。"""
+
     def __init__(self, sid: str):
         self.sid = sid
-        self.parser = StreamingPNGParser(on_event=self._on_parser_event)
-        self.events: list[dict] = []
-        self.listeners: list[threading.Queue] = []
-        # RLock：commit 时持锁广播状态事件不会自锁
-        self.lock = threading.RLock()
-        self.done = False
-        self.error_category: str | None = None
-        self.error_message: str | None = None
         self.created = time.time()
         self.last_active = time.time()
-        self.rows = 0
-        self.spool = bytearray()
+        self.lock = threading.RLock()
+
+        # 残件解析结果
         self.width: int | None = None
         self.height: int | None = None
+        self.kept_rows: list[bytes] = []
+        self.kept_count = 0
+        self.idat_verified = 0
 
-    def _on_parser_event(self, event: dict) -> None:
-        # 解析器在持锁的 upload 线程内回调，这里不再重复加锁
-        if event["type"] == "header":
-            self.width = event["width"]
-            self.height = event["height"]
-        elif event["type"] == "row":
-            self.rows += 1
-            if self.height and (self.rows == 1 or self.rows % 20 == 0
-                                or self.rows == self.height):
-                self._emit({
-                    "type": "status",
-                    "message": f"已接收并还原 {self.rows}/{self.height} 像素行"
-                               f"（当前块 CRC 未到也不影响已到行的展示）",
+        # 任务阶段：empty / awaiting_rescan / terminal_error / complete
+        self.stage = "empty"
+        self.message = ""
+        self.error_category: str | None = None
+
+        # 合并结果
+        self.result_png: bytes | None = None
+        self.merged_rows: list[bytes] = []
+        self.rescan_rows: list[bytes] = []
+        self.rescan_start: int | None = None
+        self.rescan_attempts = 0
+        self.last_rescan_error: str | None = None
+
+    def touch(self) -> None:
+        self.last_active = time.time()
+
+    def public_state(self) -> dict:
+        with self.lock:
+            state = {
+                "stage": self.stage,
+                "message": self.message,
+                "error_category": self.error_category,
+                "rescan_attempts": self.rescan_attempts,
+                "last_rescan_error": self.last_rescan_error,
+            }
+            if self.stage in ("awaiting_rescan", "complete"):
+                state.update({
+                    "width": self.width,
+                    "height": self.height,
+                    "kept_rows": self.kept_count,
+                    "missing_rows": self.height - self.kept_count,
+                    "next_row": self.kept_count + 1,
+                    "idat_verified": self.idat_verified,
                 })
-        self._emit(event)
+            if self.stage == "complete":
+                state.update({
+                    "rescan_start": self.rescan_start,
+                    "rescan_rows": len(self.rescan_rows),
+                    "result_ready": self.result_png is not None,
+                })
+            return state
 
-    def _emit(self, event: dict) -> None:
-        self.events.append(event)
-        for queue in list(self.listeners):
-            queue.put(event)
-
-    def broadcast(self, event: dict) -> None:
+    def reset(self) -> None:
         with self.lock:
-            self._emit(event)
-
-    def add_listener(self) -> "queue.Queue":
-        import queue as queue_mod
-        q: queue_mod.Queue = queue_mod.Queue()
-        with self.lock:
-            for event in self.events:
-                q.put(event)
-            self.listeners.append(q)
-        return q
-
-    def remove_listener(self, q: "queue.Queue") -> None:
-        with self.lock:
-            if q in self.listeners:
-                self.listeners.remove(q)
-
-    def fail(self, exc: PNGError) -> None:
-        # 持锁调用
-        self.done = True
-        self.error_category = exc.category
-        self.error_message = ERROR_MESSAGES.get(
-            exc.category, ERROR_MESSAGES["parse_error"]
-        )
-        detail = str(exc)
-        self._emit({
-            "type": "error",
-            "category": exc.category,
-            "message": self.error_message,
-            "detail": detail,
-        })
-        self.spool.clear()
-
-    def complete(self) -> None:
-        # 持锁调用
-        self.done = True
-        self._emit({
-            "type": "complete",
-            "width": self.width,
-            "height": self.height,
-            "rows": self.rows,
-        })
+            self.__init__(self.sid)  # type: ignore[misc]
 
 
 class SessionRegistry:
@@ -152,24 +151,92 @@ class SessionRegistry:
             self._sessions[sid] = session
         return session
 
-    def get(self, sid: str) -> Session | None:
+    def get(self, sid: str | None) -> Session | None:
+        if not sid:
+            return None
         with self._lock:
             return self._sessions.get(sid)
 
     def reap(self) -> None:
         now = time.time()
         with self._lock:
-            dead = [
-                sid for sid, s in self._sessions.items()
-                if (s.done and now - s.last_active > SESSION_TTL)
-                or (not s.done and now - s.last_active > IDLE_TTL)
-            ]
+            dead = [sid for sid, s in self._sessions.items()
+                    if now - s.last_active > SESSION_TTL]
             for sid in dead:
                 del self._sessions[sid]
 
 
 REGISTRY = SessionRegistry()
-ARCHIVE_LOCK = threading.Lock()
+
+
+class MultipartForm:
+    """最小 multipart/form-data 解析结果，只实现本服务用到的访问方式。"""
+
+    def __init__(self) -> None:
+        self._fields: dict[str, str] = {}
+        self._files: dict[str, "FileItem"] = {}
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._fields or name in self._files
+
+    def __getitem__(self, name: str) -> "FileItem":
+        return self._files[name]
+
+    def getvalue(self, name: str) -> str | None:
+        return self._fields.get(name)
+
+
+class FileItem:
+    def __init__(self, filename: str, value: bytes):
+        self.filename = filename
+        self.value = value
+
+
+def parse_multipart_body(body: bytes, content_type: str) -> MultipartForm | None:
+    """仅依赖标准库解析 multipart/form-data；畸形请求返回 None。"""
+    marker = "bound="
+    idx = content_type.find("boundary=")
+    if idx < 0:
+        return None
+    boundary = content_type[idx + len("boundary="):].strip().strip('"')
+    if not boundary:
+        return None
+    delim = b"--" + boundary.encode("latin-1")
+    form = MultipartForm()
+    # 按边界切分；第一段是前导（通常为空），最后一段是 "--" 收尾
+    parts = body.split(delim)
+    for part in parts[1:-1]:
+        if part[:2] == b"--":
+            break  # 收尾边界
+        if part[:2] == b"\r\n":
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        header_blob, _, payload = part.partition(b"\r\n\r\n")
+        if not _:
+            continue
+        headers = {}
+        for line in header_blob.split(b"\r\n"):
+            if b":" in line:
+                key, _, value = line.partition(b":")
+                headers[key.decode("latin-1").lower().strip()] = value.decode(
+                    "latin-1").strip()
+        disposition = headers.get("content-disposition", "")
+        name = None
+        filename = None
+        for token in disposition.split(";"):
+            token = token.strip()
+            if token.startswith("name="):
+                name = token[5:].strip('"')
+            elif token.startswith("filename="):
+                filename = token[9:].strip('"')
+        if not name:
+            continue
+        if filename is not None:
+            form._files[name] = FileItem(filename, payload)
+        else:
+            form._fields[name] = payload.decode("utf-8", errors="replace")
+    return form
 
 
 def ensure_archive_seed() -> None:
@@ -185,32 +252,39 @@ def ensure_archive_seed() -> None:
 # HTTP 处理
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LongSheetPNG/1.0"
+    server_version = "SheetRescan/1.0"
 
-    def log_message(self, fmt: str, *args) -> None:  # 安静一点
+    def log_message(self, fmt: str, *args) -> None:
         print("[%s] %s" % (self.log_date_time_string(), fmt % args))
 
-    # -- 工具 ------------------------------------------------------------- #
-    def _json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
+    # -- 小工具 ----------------------------------------------------------- #
+    def _json(self, payload: dict, status: int = HTTPStatus.OK,
+              extra_headers: dict | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def _error_json(self, status: int, message: str, category: str = "bad_request") -> None:
-        self._json({"ok": False, "category": category, "message": message}, status)
+    def _error_json(self, status: int, message: str,
+                    category: str = "bad_request", extra: dict | None = None) -> None:
+        payload = {"ok": False, "category": category, "message": message}
+        if extra:
+            payload.update(extra)
+        self._json(payload, status)
 
     def _static(self, rel_path: str) -> None:
-        # 只允许访问 WEB_DIR 内的普通文件
         target = os.path.normpath(os.path.join(WEB_DIR, rel_path))
         if not target.startswith(WEB_DIR + os.sep) or not os.path.isfile(target):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         ext = os.path.splitext(target)[1]
-        body = open(target, "rb").read()
+        with open(target, "rb") as f:
+            body = f.read()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", CONTENT_TYPES.get(ext, "application/octet-stream"))
         self.send_header("Content-Length", str(len(body)))
@@ -218,179 +292,295 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _get_session(self, create: bool = False) -> tuple[Session, bool]:
+        """按 Cookie 取会话；create=True 时不存在则新建并随响应种 Cookie。"""
+        cookie = self.headers.get("Cookie", "")
+        sid = None
+        for part in cookie.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == COOKIE_NAME:
+                sid = value
+                break
+        session = REGISTRY.get(sid)
+        if session is None and create:
+            session = REGISTRY.create()
+            self._session_cookie = session.sid  # type: ignore[attr-defined]
+        if session is not None:
+            session.touch()
+        return session, session is not None and sid == getattr(self, "_session_cookie", None)
+
+    def _read_body(self) -> bytes | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._error_json(HTTPStatus.LENGTH_REQUIRED, "缺少合法的 Content-Length")
+            return None
+        if length <= 0:
+            self._error_json(HTTPStatus.BAD_REQUEST, "请求体为空")
+            return None
+        if length > MAX_UPLOAD_BYTES:
+            self._error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                             ERROR_MESSAGES["too_large"], "too_large")
+            return None
+        return self.rfile.read(length)
+
+    def _parse_multipart(self, body: bytes) -> MultipartForm | None:
+        content_type = self.headers.get("Content-Type", "")
+        if "multipart/form-data" not in content_type:
+            self._error_json(HTTPStatus.BAD_REQUEST,
+                             "请使用 multipart/form-data 表单上传文件", "bad_request")
+            return None
+        form = parse_multipart_body(body, content_type)
+        if form is None:
+            self._error_json(HTTPStatus.BAD_REQUEST, "表单解析失败：缺少合法 boundary",
+                             "bad_request")
+            return None
+        return form
+
+    def _json_with_cookie(self, payload: dict, status: int = HTTPStatus.OK) -> None:
+        headers = None
+        new_sid = getattr(self, "_session_cookie", None)
+        if new_sid:
+            headers = {"Set-Cookie":
+                       f"{COOKIE_NAME}={new_sid}; Path=/; HttpOnly; SameSite=Lax"}
+        self._json(payload, status, extra_headers=headers)
+
     # -- 路由 ------------------------------------------------------------- #
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
 
-        if path == "/" or path == "/index.html":
+        if path in ("/", "/index.html"):
             return self._static("index.html")
         if path in ("/app.js", "/styles.css"):
             return self._static(path.lstrip("/"))
         if path == "/api/health":
             return self._json({"ok": True})
+        if path == "/api/state":
+            session, _ = self._get_session()
+            if session is None:
+                return self._json({"ok": True, "stage": "empty"})
+            return self._json({"ok": True, **session.public_state()})
+        if path == "/api/result":
+            return self._serve_result(as_download=query.get("download", ["0"])[0] == "1")
         if path == "/api/archive":
             return self._serve_archive(as_download=query.get("download", ["0"])[0] == "1")
-        if path == "/api/events":
-            sid = query.get("sid", [""])[0]
-            session = REGISTRY.get(sid)
-            if session is None:
-                return self._error_json(HTTPStatus.NOT_FOUND, "上传会话不存在或已过期")
-            return self._serve_sse(session)
         if path.startswith("/api/samples/"):
             return self._serve_sample(path[len("/api/samples/"):])
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        path, query = parsed.path, parse_qs(parsed.query)
+        path = parsed.path
 
-        if path == "/api/sessions":
-            session = REGISTRY.create()
-            return self._json({"ok": True, "session_id": session.sid})
-
-        if path == "/api/upload":
-            sid = query.get("sid", [""])[0]
-            session = REGISTRY.get(sid)
-            if session is None:
-                return self._error_json(HTTPStatus.NOT_FOUND, "上传会话不存在或已过期")
-            return self._handle_upload(session, query)
-
+        if path == "/api/reset":
+            session, _ = self._get_session(create=True)
+            session.reset()
+            return self._json_with_cookie({"ok": True, **session.public_state()})
+        if path == "/api/residual":
+            return self._handle_residual()
+        if path == "/api/rescan":
+            return self._handle_rescan()
         self.send_error(HTTPStatus.NOT_FOUND)
 
-    # -- 上传分片 --------------------------------------------------------- #
-    def _handle_upload(self, session: Session, query: parse_qs) -> None:
-        abort = query.get("abort", ["0"])[0] == "1"
-        end = query.get("end", ["0"])[0] == "1"
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            return self._error_json(HTTPStatus.LENGTH_REQUIRED, "缺少合法的 Content-Length")
-        if length < 0 or length > MAX_PART_BYTES:
-            return self._error_json(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                f"单个分片不能超过 {MAX_PART_BYTES} 字节",
-            )
-        data = self._read_exact(length)
-        if data is None:
-            return  # 响应已发送（截断）
+    # -- 残件上传 --------------------------------------------------------- #
+    def _handle_residual(self) -> None:
+        session, _ = self._get_session(create=True)
+        body = self._read_body()
+        if body is None:
+            return
+        form = self._parse_multipart(body)
+        if form is None:
+            return
+        item = form["residual"] if "residual" in form else None
+        if item is None or not getattr(item, "filename", None) or not item.value:
+            return self._error_json(HTTPStatus.BAD_REQUEST,
+                                    "表单缺少 residual 文件字段", "bad_request")
+        data = item.value
+        if len(data) > MAX_UPLOAD_BYTES:
+            return self._error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                    ERROR_MESSAGES["too_large"], "too_large")
 
         with session.lock:
-            session.last_active = time.time()
-            if session.done:
+            session.reset()
+            session.touch()
+            try:
+                result = parse_residual(data)
+            except PNGError as exc:
+                session.stage = "terminal_error"
+                session.error_category = exc.category
+                session.message = ERROR_MESSAGES.get(exc.category, str(exc))
+                session.message = f"{session.message}（{exc}）"
+                return self._json_with_cookie(
+                    {"ok": False, "category": exc.category,
+                     "message": session.message,
+                     "state": session.public_state()},
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                )
+
+            if result["complete"]:
+                session.stage = "terminal_error"
+                session.error_category = "no_missing_rows"
+                session.message = ("残件本身已是完整 PNG：IHDR 声明的 "
+                                   f"{result['height']} 行全部可还原，已无缺行，无需补扫。")
+                return self._json_with_cookie(
+                    {"ok": False, "category": "no_missing_rows",
+                     "message": session.message,
+                     "state": session.public_state()},
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                )
+
+            if result["kept_rows"] == 0:
+                session.stage = "terminal_error"
+                session.error_category = "no_kept_rows"
+                session.message = ("残件没有可保留的像素行：通过 CRC 校验的连续 IDAT "
+                                   "块尚不足以还原完整的一行，请重新获取残件。")
+                return self._json_with_cookie(
+                    {"ok": False, "category": "no_kept_rows",
+                     "message": session.message,
+                     "state": session.public_state()},
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                )
+
+            session.width = result["width"]
+            session.height = result["height"]
+            session.kept_rows = result["rows"]
+            session.kept_count = result["kept_rows"]
+            session.idat_verified = result["idat_verified"]
+            session.stage = "awaiting_rescan"
+            session.message = (
+                f"残件解析完成：从图首保留 {session.kept_count}/{session.height} 行，"
+                f"第一条需要补扫的是第 {session.kept_count + 1} 行。"
+            )
+            return self._json_with_cookie(
+                {"ok": True, "state": session.public_state(), "message": session.message}
+            )
+
+    # -- 补扫上传 --------------------------------------------------------- #
+    def _handle_rescan(self) -> None:
+        session, _ = self._get_session()
+        if session is None:
+            return self._error_json(HTTPStatus.NOT_FOUND,
+                                    ERROR_MESSAGES["no_residual"], "no_residual")
+        body = self._read_body()
+        if body is None:
+            return
+        form = self._parse_multipart(body)
+        if form is None:
+            return
+
+        with session.lock:
+            session.touch()
+            if session.stage != "awaiting_rescan":
                 return self._error_json(
                     HTTPStatus.CONFLICT,
-                    "该上传会话已结束，请新建会话后再上传下一张",
-                    category=session.error_category or "completed",
+                    "当前会话不接受补扫：请先上传可还原出像素行的残件。",
+                    session.error_category or "bad_request",
+                    extra={"state": session.public_state()},
                 )
-            if abort:
-                session.fail(PNGError(
-                    "客户端主动中止，字节流未传完", category="truncated"
-                ))
-                return self._json({
-                    "ok": False, "category": "truncated",
-                    "message": ERROR_MESSAGES["truncated"],
-                })
+
+            start_value = form.getvalue("start_row")
+            try:
+                start_row = int(start_value)
+            except (TypeError, ValueError):
+                return self._rescan_failure(
+                    session, "起始行必须是 1 起算的正整数，请重新填写。")
+            expected_start = session.kept_count + 1
+            if start_row != expected_start:
+                return self._rescan_failure(
+                    session,
+                    f"起始行对不上：残件保留了前 {session.kept_count} 行，"
+                    f"补扫必须从第 {expected_start} 行开始，本次填的是第 {start_row} 行。",
+                )
+
+            item = form["rescan"] if "rescan" in form else None
+            if item is None or not getattr(item, "filename", None) or not item.value:
+                return self._rescan_failure(session, "表单缺少 rescan 补扫 PNG 文件。")
+            data = item.value
+            if len(data) > MAX_UPLOAD_BYTES:
+                return self._rescan_failure(session, ERROR_MESSAGES["too_large"])
 
             try:
-                session.spool.extend(data)
-                session.parser.feed(data)
-                if end:
-                    session.parser.finish()
+                rescanned = parse_strict(data)
             except PNGError as exc:
-                session.fail(exc)
-                return self._json({
-                    "ok": False,
-                    "category": exc.category,
-                    "message": ERROR_MESSAGES.get(exc.category, str(exc)),
-                    "detail": str(exc),
-                }, HTTPStatus.UNPROCESSABLE_ENTITY)
+                return self._rescan_failure(
+                    session,
+                    f"补扫图未通过整图核验（{exc.category}）：{exc}",
+                )
 
-            if end:
-                # 整张核验通过：原子替换归档图，期间下载始终能拿到旧文件
-                self._commit_archive(session)
-                session.complete()
-                session.broadcast({
-                    "type": "status",
-                    "message": "整图核验通过，正式下载通道已切换为新归档图。",
-                })
-                return self._json({
-                    "ok": True, "committed": True,
-                    "width": session.width, "height": session.height,
-                    "rows": session.rows,
-                })
+            if rescanned["width"] != session.width:
+                return self._rescan_failure(
+                    session,
+                    f"宽度对不上：残件宽 {session.width} 像素，"
+                    f"补扫图宽 {rescanned['width']} 像素。",
+                )
+            needed = session.height - session.kept_count
+            if rescanned["height"] != needed:
+                return self._rescan_failure(
+                    session,
+                    f"行数对不上：还缺 {needed} 行，补扫图却含 {rescanned['height']} 行。",
+                )
+            if len(rescanned["rows"]) != needed:
+                return self._rescan_failure(
+                    session,
+                    f"行数对不上：补扫图仅还原出 {len(rescanned['rows'])} 行，"
+                    f"需要 {needed} 行。",
+                )
 
-        return self._json({"ok": True, "committed": False, "rows": session.rows})
+            # 全部核验通过：两段像素与各自来源一致，拼回原尺寸整图
+            merged_rows = list(session.kept_rows) + list(rescanned["rows"])
+            result_png = build_png(session.width, merged_rows)
 
-    def _read_exact(self, length: int) -> bytes | None:
-        chunks: list[bytes] = []
-        remaining = length
-        try:
-            while remaining > 0:
-                part = self.rfile.read(min(remaining, 65536))
-                if not part:
-                    break
-                chunks.append(part)
-                remaining -= len(part)
-        except (ConnectionError, OSError):
-            self._error_json(HTTPStatus.BAD_REQUEST,
-                             "请求体读取中断，按截断处理", category="truncated")
-            return None
-        if remaining != 0:
-            self._error_json(HTTPStatus.BAD_REQUEST,
-                             "请求体声明的字节未传完，按截断处理", category="truncated")
-            return None
-        return b"".join(chunks)
+            session.rescan_rows = rescanned["rows"]
+            session.rescan_start = start_row
+            session.merged_rows = merged_rows
+            session.result_png = result_png
+            session.stage = "complete"
+            session.last_rescan_error = None
+            session.message = (
+                f"补扫核验通过：补扫 {len(rescanned['rows'])} 行（第 {start_row} 行起）"
+                f"与残件保留的 {session.kept_count} 行拼接，"
+                f"完整图尺寸 {session.width}×{session.height}，可下载。"
+            )
+            return self._json(
+                {"ok": True, "message": session.message,
+                 "state": session.public_state()}
+            )
 
-    @staticmethod
-    def _commit_archive(session: Session) -> None:
-        with ARCHIVE_LOCK:
-            os.makedirs(DATA_DIR, exist_ok=True)
-            tmp = ARCHIVE_PATH + "." + session.sid + ".tmp"
-            with open(tmp, "wb") as f:
-                f.write(session.spool)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, ARCHIVE_PATH)
-        session.spool.clear()
+    def _rescan_failure(self, session: Session, message: str,
+                        status: int = HTTPStatus.UNPROCESSABLE_ENTITY) -> None:
+        # 持 session.lock 调用；会话保持 awaiting_rescan，允许换图重试
+        session.rescan_attempts += 1
+        session.last_rescan_error = message
+        self._json(
+            {"ok": False, "category": "rescan_failed", "message": message,
+             "state": session.public_state()},
+            status,
+        )
 
-    # -- SSE -------------------------------------------------------------- #
-    def _serve_sse(self, session: Session) -> None:
+    # -- 结果与归档下载 --------------------------------------------------- #
+    def _serve_result(self, as_download: bool) -> None:
+        session, _ = self._get_session()
+        if session is None or session.stage != "complete" or session.result_png is None:
+            return self._error_json(HTTPStatus.NOT_FOUND,
+                                    "还没有可下载的完整 PNG：请先完成残件与补扫核验。",
+                                    "not_ready")
+        body = session.result_png
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(body)))
+        disposition = "attachment" if as_download else "inline"
+        self.send_header("Content-Disposition",
+                         f'{disposition}; filename="completed.png"')
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "keep-alive")
         self.end_headers()
+        self.wfile.write(body)
 
-        q = session.add_listener()
-        try:
-            self.wfile.write(b": connected\n\n")
-            self.wfile.flush()
-            while True:
-                try:
-                    event = q.get(timeout=15)
-                except Exception:
-                    # 队列为空时发心跳，防止代理掐连接
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    continue
-                payload = json.dumps(event, ensure_ascii=False,
-                                     default=_sse_default).encode("utf-8")
-                self.wfile.write(b"event: " + event["type"].encode() + b"\n")
-                self.wfile.write(b"data: " + payload + b"\n\n")
-                self.wfile.flush()
-                if event["type"] in ("complete", "error"):
-                    return
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        finally:
-            session.remove_listener(q)
-
-    # -- 归档与样图 ------------------------------------------------------- #
     def _serve_archive(self, as_download: bool) -> None:
         if not os.path.exists(ARCHIVE_PATH):
             return self._error_json(HTTPStatus.SERVICE_UNAVAILABLE, "暂无归档图")
-        body = open(ARCHIVE_PATH, "rb").read()
+        with open(ARCHIVE_PATH, "rb") as f:
+            body = f.read()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "image/png")
         self.send_header("Content-Length", str(len(body)))
@@ -405,20 +595,14 @@ class Handler(BaseHTTPRequestHandler):
         target = os.path.normpath(os.path.join(SAMPLES_DIR, name))
         if not target.startswith(SAMPLES_DIR + os.sep) or not os.path.isfile(target):
             return self.send_error(HTTPStatus.NOT_FOUND)
-        body = open(target, "rb").read()
+        with open(target, "rb") as f:
+            body = f.read()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "image/png")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(body)
-
-
-def _sse_default(obj):
-    if isinstance(obj, (bytes, bytearray)):
-        # 行数据转 base64，避免二进制塞进 JSON
-        return {"b64": base64.b64encode(bytes(obj)).decode("ascii")}
-    raise TypeError(f"无法序列化 {type(obj)!r}")
 
 
 def main() -> None:
@@ -436,7 +620,7 @@ def main() -> None:
     threading.Thread(target=reaper_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     server.daemon_threads = True
-    print(f"长幅图纸服务监听 0.0.0.0:{port}，数据目录 {DATA_DIR}")
+    print(f"长幅图纸补扫服务监听 0.0.0.0:{port}，数据目录 {DATA_DIR}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
